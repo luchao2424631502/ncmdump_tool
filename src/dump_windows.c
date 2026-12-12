@@ -1,5 +1,5 @@
 #include "dump.h"
-#include <windows.h>
+#include <errno.h>
 
 static uint8_t core_key[0x10] = {
 	0x68, 0x7A, 0x48, 0x52,
@@ -21,6 +21,7 @@ static uint8_t header_valid[] = {
 };
 
 // UTF-8 字符串转宽字符（用于 Windows 文件名）
+#ifdef _WIN32
 wchar_t *utf8_to_wide(const char *utf8_str)
 {
 	if (!utf8_str) return NULL;
@@ -40,6 +41,7 @@ wchar_t *utf8_to_wide(const char *utf8_str)
 	
 	return wide_str;
 }
+#endif
 
 uint8_t *pkcs7_unpad(uint8_t *data, uint32_t *len_addr)
 {
@@ -76,7 +78,7 @@ uint8_t *cut_first(uint8_t *data, uint32_t len, uint32_t cut_num)
 uint8_t *dump(uint8_t *filedata, size_t filesize,
 		uint32_t *music_file_size, char **filename)
 {
-	uint32_t file_offset = 0;
+	size_t file_offset = 0;
 	// 0. 校验header
 	for (size_t i = 0; i < 8; i++) {
 		if (header_valid[i] != filedata[i]) {
@@ -128,9 +130,25 @@ uint8_t *dump(uint8_t *filedata, size_t filesize,
 	// 2. 解密meta_data
 	// file_offset += 128; // 不一定是固定的128
 	file_offset += original_key_length;
+	if (file_offset > filesize || filesize - file_offset < 4)
+		goto pointer_error;
 	uint32_t meta_length = *(uint32_t *)(file_offset + filedata);
 	px(meta_length);
 	file_offset += 4; // meta_data 起始偏移量=0x92 , 0x340=file_offset+meta_length
+	if (meta_length > filesize - file_offset ||
+	    filesize - file_offset - meta_length < 13)
+		goto pointer_error;
+
+	size_t cover_offset = file_offset + meta_length;
+	uint32_t cover_frame_size, image_size;
+	memcpy(&cover_frame_size, filedata + cover_offset + 5, sizeof(cover_frame_size));
+	memcpy(&image_size, filedata + cover_offset + 9, sizeof(image_size));
+	size_t image_offset = cover_offset + 13;
+	if (image_size > cover_frame_size || cover_frame_size >= filesize - image_offset)
+		goto pointer_error;
+
+	// The frame can reserve space even when there is no embedded image.
+	size_t audio_offset = image_offset + cover_frame_size;
 	uint8_t *meta_data = malloc(sizeof(uint8_t) * meta_length);
 	memcpy(meta_data, file_offset + filedata, meta_length);
 	// parray1(meta_data, meta_length); // 截止这里是没有问题的
@@ -171,24 +189,24 @@ uint8_t *dump(uint8_t *filedata, size_t filesize,
 	music_file_name[strlen(music_name)+1+strlen(music_format)] = '\0';
 	*filename = music_file_name; // 返回真实文件名
 #endif
-	file_offset += meta_length; // 跳过了元数据data
 #ifdef GET_CRC
-	uint32_t crc_value = *(uint32_t *)(filedata + file_offset);
+	uint32_t crc_value;
+	memcpy(&crc_value, filedata + cover_offset, sizeof(crc_value));
 #endif
-	file_offset += 4; // 跳过CRC
-	file_offset += 5; // 跳过GAP
-	uint32_t image_size = *(uint32_t *)(filedata + file_offset);
-	file_offset += 4; // 跳过image_size
 #ifdef GET_IMAGE
-	uint8_t *image_data = malloc(sizeof(uint8_t) * image_size);
-	memcpy(image_data, filedata + file_offset, image_size);
+	if (image_size != 0) {
+		uint8_t *image_data = malloc(image_size);
+		if (image_data) {
+			memcpy(image_data, filedata + image_offset, image_size);
+			free(image_data);
+		}
+	}
 #endif
-	file_offset += image_size; // 跳过image_data
 
 	// 生成mp3文件
-	size_t music_size = filesize - file_offset; // 音频数据字节大小
+	size_t music_size = filesize - audio_offset; // 音频数据字节大小
 	uint8_t *music_data = malloc(sizeof(uint8_t) * music_size); // 音频数据(待解密)
-	memcpy(music_data, filedata + file_offset, music_size);
+	memcpy(music_data, filedata + audio_offset, music_size);
 	px(music_size);
 
 	uint8_t *seg_data = music_data;
@@ -221,6 +239,8 @@ uint8_t *dump(uint8_t *filedata, size_t filesize,
 	free(music_format);
 	return music_data;
 pointer_error:
+	free(key_data_array);
+	free(key_box);
 	ps("pointer error\n");
 	return NULL;
 header_error:
@@ -229,61 +249,70 @@ header_error:
 }
 
 #ifndef _WIN32
-int work_convert_linux(char *input_path, int delete_source)
+int work_convert_posix(char *input_path, int delete_source)
 {
-	int fd = open(input_path, O_RDWR | O_CREAT);
-	if (-1 == fd)
+	int fd = open(input_path, O_RDONLY);
+	if (fd == -1)
 		return -1;
 
 	struct stat st;
-	if (-1 == fstat(fd, &st))
+	if (fstat(fd, &st) == -1 || !S_ISREG(st.st_mode) ||
+	    st.st_size < 14 || (uintmax_t)st.st_size > SIZE_MAX) {
+		close(fd);
 		return -1;
-	size_t filesize = st.st_size;
+	}
 
-	void *filedata = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+	size_t filesize = st.st_size;
+	void *filedata = mmap(NULL, filesize, PROT_READ, MAP_PRIVATE, fd, 0);
+	close(fd);
+	if (filedata == MAP_FAILED)
+		return -1;
 
 	uint32_t music_file_size = 0;
 	char *filename = NULL;
 	uint8_t *decode_file_data = dump(filedata, filesize,
 			&music_file_size, &filename);
-	if (!decode_file_data) {
-		ps("decode_file_data ERROR!\n");
+	munmap(filedata, filesize);
+	if (!decode_file_data)
 		return -1;
+
+	int status = -1;
+	int outfd = -1;
+	if (strchr(filename, '/') != NULL)
+		goto done;
+	outfd = open(filename, O_CREAT | O_WRONLY | O_NOFOLLOW | O_NONBLOCK, 0644);
+	if (outfd == -1)
+		goto done;
+
+	// Reject aliases of the source before truncating an existing output.
+	struct stat out_st;
+	if (fstat(outfd, &out_st) == -1 || !S_ISREG(out_st.st_mode) ||
+	    (out_st.st_dev == st.st_dev && out_st.st_ino == st.st_ino) ||
+	    ftruncate(outfd, 0) == -1)
+		goto done;
+
+	size_t offset = 0;
+	while (offset < music_file_size) {
+		ssize_t written = write(outfd, decode_file_data + offset,
+					music_file_size - offset);
+		if (written == -1 && errno == EINTR)
+			continue;
+		if (written <= 0)
+			goto done;
+		offset += written;
 	}
 
-	px(music_file_size);
+	status = close(outfd);
+	outfd = -1;
+	if (status == 0 && delete_source)
+		status = unlink(input_path);
 
-	// 生成转换的文件
-	int outfd;
-	outfd = open(filename, O_CREAT | O_RDWR, 0644);
-
-	if (-1 == outfd) {
-		ps("outfd ERROR!\n");
-		return -1;
-	}
-
-	uint32_t tmp_offset = 0;
-	uint32_t tmp_size = 0;
-	while (tmp_offset < music_file_size) {
-		tmp_size = write(outfd, decode_file_data + tmp_offset, music_file_size - tmp_offset);
-		tmp_offset += tmp_size;
-	}
-
-	close(fd);
-	close(outfd);
-	munmap(filedata, st.st_size);
-	// 释放文件数据非常重要(否则内存占用的很严重)
+done:
+	if (outfd != -1)
+		close(outfd);
 	free(decode_file_data);
 	free(filename);
-
-	// 如果指定了 -x 选项，删除原 ncm 文件
-	if (delete_source) {
-		if (unlink(input_path) == -1) {
-			ps("Failed to delete source file\n");
-		}
-	}
-
-	return 0;
+	return status;
 }
 
 #else

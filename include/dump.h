@@ -6,7 +6,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
-#ifndef _WIN32 // linux
+#ifndef _WIN32 // POSIX
 #include <sys/mman.h>
 #else // windows
 #include <windows.h>
@@ -52,7 +52,7 @@
 typedef unsigned char uint8_t;
 typedef unsigned int uint32_t; 
 
-int work_convert_linux(char *input_path, int delete_source);
+int work_convert_posix(char *input_path, int delete_source);
 int work_convert_windows(char *input_path, int delete_source);
 int work_convert_windows_with_output(char *input_path, char *output_path, int delete_source);
 uint8_t *dump(uint8_t *filedata, size_t filesize, 

@@ -31,7 +31,11 @@ void *thread_function(void *arg)
 	int success_count = 0;
 	for (int i = left; i < right; i++)
 	{
+#ifdef _WIN32
 		int ret = work_convert_windows(file_name[i], args->delete_source);
+#else
+		int ret = work_convert_posix(file_name[i], args->delete_source);
+#endif
 		if (ret == 0)
 			success_count++;
 	}
@@ -41,7 +45,7 @@ void *thread_function(void *arg)
 	return NULL;
 }
 
-int main(size_t argc, char *argv[])
+int main(int argc, char *argv[])
 {
 	/* 解析命令行 */
 	// opterr = 0;

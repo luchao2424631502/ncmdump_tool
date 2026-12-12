@@ -10,15 +10,20 @@ CLI_SRC=$(CORE_SRC) src/ncm.c
 GUI_SRC=$(CORE_SRC) gui/gui_main.c gui/gui_window.c gui/gui_handler.c gui/gui_worker.c gui/gui_table.c gui/resource.o
 
 # 默认目标
+ifeq ($(OS),Windows_NT)
 all: cli gui
+CLI_SUFFIX=.exe
+else
+all: cli
+endif
 
 cli: $(CLI_TARGET)
-	@echo "CLI 构建完成: $(CLI_TARGET).exe"
+	@echo "CLI 构建完成: $(CLI_TARGET)$(CLI_SUFFIX)"
 
 gui: $(GUI_TARGET)
 	@echo "GUI 构建完成: $(GUI_TARGET).exe"
 
-$(CLI_TARGET):
+$(CLI_TARGET): $(CLI_SRC) include/dump.h Makefile
 	$(CC) -o $(CLI_TARGET) $(INCLUDE) -O2 $(CLI_SRC) -lpthread
 
 gui/resource.o: gui/resource.rc
